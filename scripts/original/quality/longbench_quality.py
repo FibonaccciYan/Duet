@@ -26,14 +26,18 @@ from src.reference.sparse.llada_patch import patch_moe_experts
 
 
 TASKS = ("hotpotqa", "triviaqa", "narrativeqa", "qasper", "multifieldqa_en")
-AVAILABLE_TASKS = (*TASKS, "gov_report")
+ROUGE_TASKS = ("gov_report", "qmsum")
+AVAILABLE_TASKS = (*TASKS, "2wikimqa", "musique", "gov_report", "qmsum")
 GEN_LENGTHS = {
     "hotpotqa": 32,
     "triviaqa": 32,
+    "2wikimqa": 32,
+    "musique": 32,
     "narrativeqa": 128,
     "qasper": 128,
     "multifieldqa_en": 64,
     "gov_report": 512,
+    "qmsum": 512,
 }
 LLADA_THRESHOLD = 0.7
 LLADA_EDITING_THRESHOLD = 0.5
@@ -196,7 +200,7 @@ def summarize(rows: list[dict], tasks=TASKS) -> dict:
         selected = [row for row in rows if row["task"] == task]
         if not selected:
             continue
-        if task == "gov_report":
+        if task in ROUGE_TASKS:
             result[task] = {
                 "count": len(selected),
                 "rouge_l": 100 * sum(row["rouge_l"] for row in selected) / len(selected),
@@ -210,12 +214,18 @@ def summarize(rows: list[dict], tasks=TASKS) -> dict:
     if len(result) == 1:
         result["overall"] = next(iter(result.values())).copy()
     else:
-        selected = [row for row in rows if row["task"] != "gov_report"]
+        selected = [row for row in rows if row["task"] not in ROUGE_TASKS]
         if selected:
             result["overall"] = {
                 "count": len(selected),
                 "f1": sum(row["f1"] for row in selected) / len(selected),
                 "exact_match": sum(row["exact_match"] for row in selected) / len(selected),
+            }
+        rouge_selected = [row for row in rows if row["task"] in ROUGE_TASKS]
+        if rouge_selected:
+            result["overall_rouge_l"] = {
+                "count": len(rouge_selected),
+                "rouge_l": 100 * sum(row["rouge_l"] for row in rouge_selected) / len(rouge_selected),
             }
     return result
 
@@ -363,7 +373,7 @@ def main() -> int:
                     "truncated": truncated,
                     "elapsed_seconds": elapsed_seconds,
                 }
-                if task == "gov_report":
+                if task in ROUGE_TASKS:
                     row["rouge_l"] = rouge_l_score(prediction, answers)
                 rows.append(row)
                 progress.write(json.dumps(row, ensure_ascii=False) + "\n")

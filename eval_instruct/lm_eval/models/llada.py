@@ -136,6 +136,15 @@ class LLaDA(LM):
                 f"{self.MODEL_NAME} block-cache evaluation requires batch_size=1"
             )
 
+        if (
+            str(device).startswith("cuda")
+            and not torch.cuda.is_available()
+            and hasattr(torch, "npu")
+            and torch.npu.is_available()
+        ):
+            idx = str(device).split(":", 1)[1] if ":" in str(device) else "0"
+            device = f"npu:{idx}"
+
         accelerator = Accelerator(
             kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(weeks=52))]
         )
@@ -147,19 +156,36 @@ class LLaDA(LM):
         else:
             self._device = torch.device(device)
 
-        load_kwargs = {
-            "trust_remote_code": trust_remote_code,
-            "torch_dtype": get_dtype(dtype),
-            "attn_implementation": attn_implementation,
-        }
-        if self._device.type != "cpu":
-            load_kwargs["device_map"] = {"": str(self._device)}
+        if self._device.type == "npu":
+            from src.model.llada2_1.configuration import LLaDA2MoeConfig
+            from src.model.llada2_1.modeling import LLaDA2MoeModelLM
 
-        self.model = transformers.AutoModelForCausalLM.from_pretrained(
-            pretrained, **load_kwargs
-        ).eval()
-        if self._device.type == "cpu":
-            self.model.to(self._device)
+            cfg = LLaDA2MoeConfig.from_pretrained(pretrained)
+            self.model = (
+                LLaDA2MoeModelLM.from_pretrained(
+                    pretrained,
+                    config=cfg,
+                    torch_dtype=get_dtype(dtype),
+                    attn_implementation=attn_implementation,
+                    trust_remote_code=False,
+                )
+                .to(self._device)
+                .eval()
+            )
+        else:
+            load_kwargs = {
+                "trust_remote_code": trust_remote_code,
+                "torch_dtype": get_dtype(dtype),
+                "attn_implementation": attn_implementation,
+            }
+            if self._device.type != "cpu":
+                load_kwargs["device_map"] = {"": str(self._device)}
+
+            self.model = transformers.AutoModelForCausalLM.from_pretrained(
+                pretrained, **load_kwargs
+            ).eval()
+            if self._device.type == "cpu":
+                self.model.to(self._device)
         self.tokenizer = transformers.AutoTokenizer.from_pretrained(
             pretrained, trust_remote_code=trust_remote_code
         )
@@ -405,6 +431,8 @@ class LLaDA(LM):
         generated_tokens = 0
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
+        elif self.device.type == "npu":
+            torch.npu.synchronize(self.device)
         start = time.perf_counter()
 
         for request in tqdm(
@@ -424,6 +452,8 @@ class LLaDA(LM):
 
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
+        elif self.device.type == "npu":
+            torch.npu.synchronize(self.device)
         elapsed = time.perf_counter() - start
         throughput = generated_tokens / elapsed if elapsed else 0.0
         self._generation_stats = {

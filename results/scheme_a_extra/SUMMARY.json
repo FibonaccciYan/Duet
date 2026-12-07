@@ -1,0 +1,156 @@
+{
+  "model": "LLaDA2.1-mini",
+  "hardware": "1x Huawei Ascend 910B2 (64GB HBM, CANN 9.0.0, torch 2.10.0, torch_npu 2.10.0)",
+  "short_reasoning": {
+    "gsm8k": {
+      "dense": {
+        "results": {
+          "gsm8k": {
+            "alias": "gsm8k",
+            "exact_match,strict-match": 0.0,
+            "exact_match_stderr,strict-match": 0.0,
+            "exact_match,flexible-extract": 0.8438210765731615,
+            "exact_match_stderr,flexible-extract": 0.009999509369757466
+          }
+        },
+        "result_file": "/data/Duet/results/scheme_a_extra/short/dense_gsm8k/full/llada21/gsm8k/gsm8k/__data__models__LLaDA2.1-mini/results_2026-12-07T11-02-05.481963.json",
+        "gen_seconds": 2155.64,
+        "generated_tokens": 348951,
+        "tokens_per_second": 161.88
+      },
+      "qktc_b256": {
+        "results": {
+          "gsm8k": {
+            "alias": "gsm8k",
+            "exact_match,strict-match": 0.0,
+            "exact_match_stderr,strict-match": 0.0,
+            "exact_match,flexible-extract": 0.8362395754359363,
+            "exact_match_stderr,flexible-extract": 0.010193237214420985
+          }
+        },
+        "result_file": "/data/Duet/results/scheme_a_extra/short/qktc_b256_gsm8k/full/llada21/gsm8k/gsm8k/__data__models__LLaDA2.1-mini/results_2026-12-07T11-49-57.756198.json",
+        "gen_seconds": 2797.68,
+        "generated_tokens": 347622,
+        "tokens_per_second": 124.25
+      }
+    },
+    "math500": {
+      "dense": {
+        "results": {
+          "math_500": {
+            "alias": "math_500",
+            "exact_match,none": 0.672,
+            "exact_match_stderr,none": 0.02101702716517549,
+            "math_verify,none": 0.802,
+            "math_verify_stderr,none": 0.017838958963847237
+          }
+        },
+        "result_file": "/data/Duet/results/scheme_a_extra/short/dense_math500/full/llada21/math500/math500/__data__models__LLaDA2.1-mini/results_2026-12-07T12-36-45.322774.json",
+        "gen_seconds": 2688.82,
+        "generated_tokens": 473888,
+        "tokens_per_second": 176.24
+      },
+      "qktc_b256": {
+        "results": {
+          "math_500": {
+            "alias": "math_500",
+            "exact_match,none": 0.56,
+            "exact_match_stderr,none": 0.022221331534143025,
+            "math_verify,none": 0.674,
+            "math_verify_stderr,none": 0.020984009562393567
+          }
+        },
+        "result_file": "/data/Duet/results/scheme_a_extra/short/qktc_b256_math500/full/llada21/math500/math500/__data__models__LLaDA2.1-mini/results_2026-12-07T13-51-11.569296.json",
+        "gen_seconds": 4387.58,
+        "generated_tokens": 509388,
+        "tokens_per_second": 116.1
+      }
+    }
+  },
+  "longbench_extra_multihop_qa": {
+    "dense": {
+      "scores": {
+        "2wikimqa": {
+          "count": 200,
+          "f1": 0.4875333929480481,
+          "exact_match": 0.4
+        },
+        "musique": {
+          "count": 200,
+          "f1": 0.3116513466662444,
+          "exact_match": 0.19
+        },
+        "overall": {
+          "count": 400,
+          "f1": 0.3995923698071466,
+          "exact_match": 0.295
+        }
+      },
+      "total_samples": 400,
+      "total_gen_seconds": 208.91,
+      "total_generated_tokens": 5017,
+      "tokens_per_second": 24.02,
+      "per_task_gen_seconds": {
+        "2wikimqa": 76.42,
+        "musique": 132.49
+      },
+      "report_file": "/data/Duet/results/scheme_a_extra/longbench/dense_extra2/full/llada21/report.json"
+    },
+    "qktc_soft256": {
+      "scores": {
+        "2wikimqa": {
+          "count": 200,
+          "f1": 0.48518940781440784,
+          "exact_match": 0.365
+        },
+        "musique": {
+          "count": 200,
+          "f1": 0.3032186267103236,
+          "exact_match": 0.19
+        },
+        "overall": {
+          "count": 400,
+          "f1": 0.39420401726236604,
+          "exact_match": 0.2775
+        }
+      },
+      "total_samples": 400,
+      "total_gen_seconds": 217.48,
+      "total_generated_tokens": 5090,
+      "tokens_per_second": 23.4,
+      "per_task_gen_seconds": {
+        "2wikimqa": 78.08,
+        "musique": 139.4
+      },
+      "report_file": "/data/Duet/results/scheme_a_extra/longbench/qktc_soft256_extra2/full/llada21/report.json"
+    },
+    "qktc_strict1024": {
+      "scores": {
+        "2wikimqa": {
+          "count": 200,
+          "f1": 0.48603938695404225,
+          "exact_match": 0.38
+        },
+        "musique": {
+          "count": 200,
+          "f1": 0.3106952548403859,
+          "exact_match": 0.205
+        },
+        "overall": {
+          "count": 400,
+          "f1": 0.39836732089721427,
+          "exact_match": 0.2925
+        }
+      },
+      "total_samples": 400,
+      "total_gen_seconds": 223.61,
+      "total_generated_tokens": 5106,
+      "tokens_per_second": 22.83,
+      "per_task_gen_seconds": {
+        "2wikimqa": 80.98,
+        "musique": 142.62
+      },
+      "report_file": "/data/Duet/results/scheme_a_extra/longbench/qktc_strict1024_extra2/full/llada21/report.json"
+    }
+  }
+}

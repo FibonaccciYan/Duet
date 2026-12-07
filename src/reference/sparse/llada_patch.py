@@ -909,8 +909,13 @@ def _block_cache_generate(self, *args, **kwargs):
     )
 
     npu_runner = getattr(self, "_npu_graph_runner", None)
+    initial_prefix_needed = (
+        max(0, fixed_prefix_length + min(gen_length, 768) - block_length)
+        if eos_early_stop
+        else max(0, total_length - block_length)
+    )
     npu_gen_id = (
-        npu_runner.begin_generation(max(0, total_length - block_length), prefix_sparse)
+        npu_runner.begin_generation(initial_prefix_needed, prefix_sparse)
         if npu_runner is not None and npu_runner.is_enabled(block_length)
         else 0
     )
