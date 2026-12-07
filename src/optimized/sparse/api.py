@@ -28,4 +28,6 @@ def patch_model(model, model_name="auto", exact_rope=False, **kwargs):
     if exact_rope:
         from src.kernels.optimized.rope_runtime import install as install_rope
         model._versioned_rope_patch_count = install_rope(model)
+    from src.kernels.optimized.llada_npu_graph import install_llada_npu_graph
+    install_llada_npu_graph(model)
     return result

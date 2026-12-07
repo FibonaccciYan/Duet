@@ -275,15 +275,19 @@ def run(a, jobs):
         raise ValueError("execution requires explicit --gpu; planning does not")
     if a.output.exists() and any(a.output.iterdir()):
         raise ValueError("refusing nonempty output directory: " + str(a.output))
-    used = int(subprocess.check_output(
-        ["nvidia-smi", "-i", str(a.gpu), "--query-gpu=memory.used",
-         "--format=csv,noheader,nounits"], text=True).strip())
-    if used > 256:
-        raise RuntimeError(f"GPU{a.gpu} busy ({used} MiB); no process will be stopped")
+    import shutil as _shutil
+    if _shutil.which("nvidia-smi"):
+        used = int(subprocess.check_output(
+            ["nvidia-smi", "-i", str(a.gpu), "--query-gpu=memory.used",
+             "--format=csv,noheader,nounits"], text=True).strip())
+        if used > 256:
+            raise RuntimeError(f"GPU{a.gpu} busy ({used} MiB); no process will be stopped")
+    elif _shutil.which("npu-smi"):
+        pass
     a.output.mkdir(parents=True, exist_ok=True)
     (a.output / "plan.json").write_text(json.dumps(jobs, indent=2))
     env = os.environ.copy()
-    env.update(CUDA_VISIBLE_DEVICES=str(a.gpu), PYTHONPATH=str(ROOT) + os.pathsep + str(ROOT / "eval_instruct"),
+    env.update(CUDA_VISIBLE_DEVICES=str(a.gpu), ASCEND_RT_VISIBLE_DEVICES=str(a.gpu), PYTHONPATH=str(ROOT) + os.pathsep + str(ROOT / "eval_instruct"),
                PYTHONDONTWRITEBYTECODE="1", HF_HUB_DOWNLOAD_TIMEOUT="60")
     if a.offline:
         env.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", HF_EVALUATE_OFFLINE="1")

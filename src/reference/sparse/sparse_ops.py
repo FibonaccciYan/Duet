@@ -244,7 +244,7 @@ def _rotate_half(x):
 
 
 def _apply_rotary(query, cos, sin):
-    if query.is_cuda:
+    if query.device.type in ("cuda", "npu"):
         return rotary_embedding(query, cos, sin)
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
@@ -461,6 +461,7 @@ def _compact_prefix_cache(
     previous_length=0,
     *,
     prefix_start_layer=0,
+    queries_already_rotated=False,
 ):
     family = "sdar" if model.config.model_type == "sdar" else "llada"
     strict = getattr(model.config, family + "_prefix_strict_budget", False)
@@ -505,6 +506,31 @@ def _compact_prefix_cache(
         and getattr(model.config, "sdar_prefix_share_layer_pairs", False)
         else 1
     )
+    if (
+        collector is None
+        and selector in ("raw_l1", "qk_tc")
+        and group_size == 1
+        and prefix_start_layer == 0
+        and budget > 0
+        and prefix_cache[0][0].device.type == "npu"
+    ):
+        from src.npu_compat import npu_batch_compact_prefix_cache
+
+        batched = npu_batch_compact_prefix_cache(
+            model,
+            prefix_cache,
+            prefix_length,
+            captured_queries,
+            block_position_ids,
+            token_budget,
+            previous_indices,
+            previous_length,
+            strict_budget=strict,
+            queries_already_rotated=queries_already_rotated,
+            selector=selector,
+        )
+        if batched is not None:
+            return batched
     # Retain pair representatives, including a pair straddling the boundary.
     # Its shallow member bypasses selection; its deep member still uses the
     # original odd-layer query. Never downgrade grouping without query capture.
@@ -533,7 +559,7 @@ def _compact_prefix_cache(
         query = captured_queries[representative]
         if query is None:
             raise RuntimeError("Failed to capture a layer query during dense refresh")
-        if cos is None:
+        if cos is None and not queries_already_rotated:
             cos, sin = model.model.rotary_emb(query, block_position_ids)
         key = prefix_cache[representative][0]
         candidates = None
@@ -553,7 +579,7 @@ def _compact_prefix_cache(
         if strict or stats is not None:
             extra.update(strict_budget=strict, selection_stats=stats)
         indices = _prefix_indices(
-            _apply_rotary(query, cos, sin),
+            query if queries_already_rotated else _apply_rotary(query, cos, sin),
             key,
             token_budget,
             chunk_size,

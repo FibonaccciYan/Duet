@@ -1,6 +1,7 @@
 """Dense-only efficient SDPA, without modifying shared Sparse functions."""
 import functools
 import types
+import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -43,6 +44,8 @@ def install(model, family):
                              for name in ("query_sparse", "prefix_sparse", "losa"))
                 if sparse:
                     return original(*args, **kwargs)
+                if hasattr(torch, "npu") and torch.npu.is_available():
+                    return dense_forward(*args, **kwargs)
                 with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
                     return dense_forward(*args, **kwargs)
             return forward

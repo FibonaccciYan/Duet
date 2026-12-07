@@ -12,6 +12,7 @@ import subprocess
 import textwrap
 import time
 import torch
+from src.npu_compat import make_event as _make_event, synchronize as _dev_sync, device_name as _dev_name, default_device as _default_dev
 from src.reference.losa.generation import load_model_and_tokenizer
 from src.runtime import patch_method
 
@@ -35,7 +36,7 @@ class Clock:
     def iteration(self, index):
         before = self.cached
         if self.timing:
-            a, b = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+            a, b = [_make_event() for _ in range(2)]
             a.record()
         yield
         if self.timing and self.cached != before:
@@ -168,13 +169,13 @@ def main():
         assert len(ids) == args.length
         if len(ids) > prompt_length:
             ids = ids[:prompt_length//2] + ids[-(prompt_length-prompt_length//2):]
-        return torch.tensor([ids], dtype=torch.long, device="cuda")
+        return torch.tensor([ids], dtype=torch.long, device=_default_dev())
 
     manifest = dict(model=args.model, model_path=MODELS[args.model], method=args.method,
                     requested_context=args.length, actual_prompt_tokens=prompt_length,
                     generation=options, sparse_config=getattr(model.config, family+"_sparse_config"),
                     sample_count=min(args.limit,80), repeats=args.repeats, warmups=2,
-                    gpu="physical4", gpu_name=torch.cuda.get_device_name(),
+                    gpu="physical4", gpu_name=_dev_name(),
                     torch=torch.__version__, source=str(source), source_sha256=sha(source),
                     git_head=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
                     git_status=subprocess.check_output(["git","status","--short"],text=True),
@@ -192,10 +193,10 @@ def main():
         clock = Clock()
         call = make_driver(model.generate, clock)
         torch.manual_seed(42)
-        torch.cuda.synchronize()
+        _dev_sync()
         t = time.perf_counter()
         output = call(model, inputs=first, **options)
-        torch.cuda.synchronize()
+        _dev_sync()
         assert output.shape == (1,256)
         warmups.append(time.perf_counter()-t)
         print("WARM",args.model,args.method,args.length,i,warmups[-1],flush=True)
@@ -211,10 +212,10 @@ def main():
             clock = Clock()
             call = make_driver(model.generate, clock)
             torch.manual_seed(42)
-            torch.cuda.synchronize()
+            _dev_sync()
             t = time.perf_counter()
             output = call(model, inputs=inputs, **options)
-            torch.cuda.synchronize()
+            _dev_sync()
             seconds = time.perf_counter()-t
             assert output.shape == (1,256)
             tokens = output.cpu().tolist()[0]
@@ -232,7 +233,7 @@ def main():
         call = make_driver(model.generate,clock)
         torch.manual_seed(42)
         measured = call(model,inputs=inputs,**options)
-        torch.cuda.synchronize()
+        _dev_sync()
         records = clock.rows()
         stable = [r["cuda_ms"] for r in records if r["steady"]]
         token_match = measured.cpu().tolist()[0] == runs[0]["output_ids"]

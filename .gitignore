@@ -230,3 +230,7 @@ third_party/
 
 # Local run archives and verification outputs (source docs live in docs/)
 /artifacts/
+
+# AscendC compiled shared libraries
+src/csrc/*.so
+src/csrc/*.o

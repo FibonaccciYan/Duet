@@ -24,6 +24,98 @@ from .sparse_ops import (
 from .triton_kernels import _triton_moe_infer, block_causal_prefill
 
 
+class _NPUStaticPrefixCache:
+    """Pre-allocated static KV buffer eliminating multi-GB DynamicCache torch.cat copies on NPU."""
+
+    def __init__(self, num_layers: int, num_kv_heads: int, capacity: int, head_dim: int, dtype: torch.dtype, device: torch.device):
+        self.k_buf = torch.empty((num_layers, 1, num_kv_heads, capacity, head_dim), dtype=dtype, device=device)
+        self.v_buf = torch.empty((num_layers, 1, num_kv_heads, capacity, head_dim), dtype=dtype, device=device)
+        self.seq_len = 0
+
+    def view_at(self, base_len: int) -> "_NPUStaticPrefixView":
+        return _NPUStaticPrefixView(self, base_len)
+
+    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs=None):
+        s = key_states.shape[2]
+        end = self.seq_len + s
+        self.k_buf[layer_idx, :, :, self.seq_len : end, :].copy_(key_states)
+        self.v_buf[layer_idx, :, :, self.seq_len : end, :].copy_(value_states)
+        if layer_idx == self.k_buf.shape[0] - 1:
+            self.seq_len = end
+        return self.k_buf[layer_idx, :, :, :end, :], self.v_buf[layer_idx, :, :, :end, :]
+
+    def to_legacy_cache(self):
+        n = self.seq_len
+        return tuple(
+            (self.k_buf[l, :, :, :n, :], self.v_buf[l, :, :, :n, :])
+            for l in range(self.k_buf.shape[0])
+        )
+
+
+class _NPUStaticPrefixView:
+    """Ephemeral block-refresh view writing [base_len : base_len + S] in-place."""
+
+    def __init__(self, parent: _NPUStaticPrefixCache, base_len: int):
+        self.parent = parent
+        self.base_len = base_len
+        self.end_len = base_len
+
+    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs=None):
+        s = key_states.shape[2]
+        end = self.base_len + s
+        self.parent.k_buf[layer_idx, :, :, self.base_len : end, :].copy_(key_states)
+        self.parent.v_buf[layer_idx, :, :, self.base_len : end, :].copy_(value_states)
+        self.end_len = end
+        return self.parent.k_buf[layer_idx, :, :, :end, :], self.parent.v_buf[layer_idx, :, :, :end, :]
+
+    def to_legacy_cache(self):
+        n = self.end_len
+        p = self.parent
+        return tuple(
+            (p.k_buf[l, :, :, :n, :], p.v_buf[l, :, :, :n, :])
+            for l in range(p.k_buf.shape[0])
+        )
+
+
+def _prepare_fixed_prefix_cache(model, x, position_ids, fixed_prefix_length: int, total_length: int, mask_dtype: torch.dtype):
+    if x.device.type == "npu" and getattr(model.config, "model_type", None) == "llada2_moe":
+        head_dim = getattr(model.config, "head_dim", None) or (
+            model.config.hidden_size // model.config.num_attention_heads
+        )
+        cap = max(total_length, 32768)
+        cache = getattr(model, "_npu_shared_prefix_cache", None)
+        if (
+            cache is None
+            or cache.k_buf.device != x.device
+            or cache.k_buf.dtype != mask_dtype
+            or cache.k_buf.shape[3] < cap
+        ):
+            model._npu_shared_prefix_cache = None
+            cache = _NPUStaticPrefixCache(
+                model.config.num_hidden_layers,
+                model.config.num_key_value_heads,
+                cap,
+                head_dim,
+                mask_dtype,
+                x.device,
+            )
+            model._npu_shared_prefix_cache = cache
+        cache.seq_len = 0
+    else:
+        cache = DynamicCache()
+    prefill_chunk = 8192
+    for start in range(0, fixed_prefix_length, prefill_chunk):
+        end = min(start + prefill_chunk, fixed_prefix_length)
+        _dense_block_prefill(
+            model,
+            x[:, start:end],
+            position_ids[:, start:end],
+            cache,
+            compute_logits=False,
+        )
+    return cache
+
+
 def _prefill_attention_forward(
     self,
     hidden_states,
@@ -67,6 +159,10 @@ def _prefill_attention_forward(
         query, key = self.query_layernorm(query), self.key_layernorm(key)
     cos, sin = position_embeddings
     query, key = _apply_rotary(query, cos, sin), _apply_rotary(key, cos, sin)
+    fast_cap = getattr(model, "_llada_fast_rotated_queries", None)
+    if fast_cap is not None:
+        cap_start = model._llada_fast_capture_start
+        fast_cap[self.layer_idx] = query[:, :, cap_start:, :].contiguous()
     if past_key_value is not None:
         key, value = past_key_value.update(
             key, value, self.layer_idx, {"sin": sin, "cos": cos}
@@ -76,9 +172,17 @@ def _prefill_attention_forward(
     return self.dense(output), None, past_key_value
 
 
-def _dense_block_prefill(model, input_ids, position_ids, cache=None):
+def _dense_block_prefill(
+    model,
+    input_ids,
+    position_ids,
+    cache=None,
+    *,
+    compute_logits=True,
+    logits_slice=None,
+):
     """Run LLaDA's first block pass using implicit block-causal metadata."""
-    if not input_ids.is_cuda:
+    if input_ids.device.type not in ("cuda", "npu"):
         length = input_ids.shape[1]
         blocks = torch.arange(length, device=input_ids.device) // 32
         allowed = blocks[:, None] >= blocks[None, :]
@@ -112,8 +216,15 @@ def _dense_block_prefill(model, input_ids, position_ids, cache=None):
             )[0]
     finally:
         model._llada_triton_prefill = False
+    if not compute_logits:
+        return SimpleNamespace(logits=None, past_key_values=cache)
+    tail_hidden = (
+        hidden_states[:, -logits_slice:, :]
+        if logits_slice is not None and hidden_states.shape[1] > logits_slice
+        else hidden_states
+    )
     return SimpleNamespace(
-        logits=model.lm_head(base.norm(hidden_states)), past_key_values=cache
+        logits=model.lm_head(base.norm(tail_hidden)), past_key_values=cache
     )
 
 
@@ -435,17 +546,25 @@ def _transfer_tokens(
         mask_candidates = torch.zeros_like(active_mask)
         mask_candidates.index_fill_(1, logit_positions, True)
         mask_candidates &= active_mask
-    high_confidence = (mask_confidence[0] > threshold) & mask_candidates[0]
-    mask_transfer = torch.zeros_like(active_mask)
-    if int(high_confidence.sum().item()) >= num_to_transfer:
-        mask_transfer[0] = high_confidence
+    if num_to_transfer == 1:
+        best_idx = mask_confidence.argmax(dim=-1, keepdim=True)
+        fallback_one = (
+            torch.zeros_like(active_mask).scatter_(1, best_idx, True)
+            & mask_candidates
+        )
+        mask_transfer = ((mask_confidence > threshold) & mask_candidates) | fallback_one
     else:
-        available = int(mask_candidates.sum().item())
-        if available:
-            indices = torch.topk(
-                mask_confidence[0], k=min(num_to_transfer, available)
-            ).indices
-            mask_transfer[0, indices] = True
+        high_confidence = (mask_confidence[0] > threshold) & mask_candidates[0]
+        mask_transfer = torch.zeros_like(active_mask)
+        if int(high_confidence.sum().item()) >= num_to_transfer:
+            mask_transfer[0] = high_confidence
+        else:
+            available = int(mask_candidates.sum().item())
+            if available:
+                indices = torch.topk(
+                    mask_confidence[0], k=min(num_to_transfer, available)
+                ).indices
+                mask_transfer[0, indices] = True
 
     if logit_positions is None:
         editable = (~active_mask) & (~prompt_mask.unsqueeze(0))
@@ -455,8 +574,7 @@ def _transfer_tokens(
         transfer = mask_transfer | editing.unsqueeze(0)
     else:
         transfer = mask_transfer
-    if transfer.any():
-        block_tokens[transfer] = prediction_tokens[transfer]
+    torch.where(transfer, prediction_tokens, block_tokens, out=block_tokens)
     return block_tokens, transfer
 
 
@@ -510,6 +628,7 @@ def _layer_attention_mask(
             prefix_positions.numel() + key_positions.numel(),
         )
     )
+    result._all_visible = True
     if cache is not None:
         cache[cache_key] = result
     return result
@@ -536,6 +655,29 @@ def _cached_forward(
     original_prefix_length=None,
     maskless_attention=None,
 ):
+    npu_runner = selection_state.get("npu_runner") if isinstance(selection_state, dict) else None
+    if (
+        npu_runner is not None
+        and not model.config.llada_losa
+        and getattr(model, "_llada_query_losa_collector", None) is None
+    ):
+        fast_out = npu_runner.step_forward(
+            input_ids,
+            position_ids,
+            selection_state,
+            mask_id=mask_id,
+            ratio=ratio,
+            top_k=top_k,
+            selection_interval=selection_interval,
+            query_dense_threshold=query_dense_threshold,
+            temperature=temperature,
+            top_p=top_p,
+            query_sparse=query_sparse,
+            selection_layer=selection_layer,
+            threshold=threshold,
+        )
+        if fast_out is not None:
+            return fast_out
     if maskless_attention is None:
         maskless_attention = query_sparse
     base = model.model
@@ -758,18 +900,20 @@ def _block_cache_generate(self, *args, **kwargs):
         query_requested
         and fixed_prefix_length >= self.config.llada_query_min_prefix_length
     )
-    fixed_prefix_cache = None
-    if input_ids.is_cuda and fixed_prefix_length:
-        fixed_prefix_cache = DynamicCache()
-        prefill_chunk = 8192
-        for start in range(0, fixed_prefix_length, prefill_chunk):
-            end = min(start + prefill_chunk, fixed_prefix_length)
-            _dense_block_prefill(
-                self,
-                x[:, start:end],
-                position_ids[:, start:end],
-                fixed_prefix_cache,
-            )
+    fixed_prefix_cache = (
+        _prepare_fixed_prefix_cache(
+            self, x, position_ids, fixed_prefix_length, total_length, mask_dtype
+        )
+        if input_ids.device.type in ("cuda", "npu") and fixed_prefix_length
+        else None
+    )
+
+    npu_runner = getattr(self, "_npu_graph_runner", None)
+    npu_gen_id = (
+        npu_runner.begin_generation(max(0, total_length - block_length), prefix_sparse)
+        if npu_runner is not None and npu_runner.is_enabled(block_length)
+        else 0
+    )
 
     previous_prefix_indices = None
     previous_prefix_length = 0
@@ -786,27 +930,47 @@ def _block_cache_generate(self, *args, **kwargs):
             prompt_mask[: min(prompt_length - block_start, block_length)] = True
 
         captured_queries = handles = None
+        queries_already_rotated = False
         if prefix_sparse and block_start:
             capture_start = (
                 block_start - fixed_prefix_length
                 if fixed_prefix_cache is not None
                 else block_start
             )
-            captured_queries, handles = _capture_block_queries(self, capture_start)
+            if (
+                input_ids.device.type == "npu"
+                and getattr(self, "_prefix_selection_stats", None) is None
+                and getattr(self.config, "llada_prefix_selector", "raw_l1") in ("raw_l1", "qk_tc")
+            ):
+                captured_queries = [None] * len(self.model.layers)
+                self._llada_fast_rotated_queries = captured_queries
+                self._llada_fast_capture_start = capture_start
+                queries_already_rotated = True
+            else:
+                captured_queries, handles = _capture_block_queries(self, capture_start)
         try:
             if fixed_prefix_cache is None:
-                dense_outputs = _dense_block_prefill(self, cur_x, cur_positions)
+                dense_outputs = _dense_block_prefill(
+                    self, cur_x, cur_positions, logits_slice=block_length
+                )
             else:
-                refresh_cache = DynamicCache.from_legacy_cache(
-                    fixed_prefix_cache.to_legacy_cache()
+                refresh_cache = (
+                    fixed_prefix_cache.view_at(fixed_prefix_length)
+                    if isinstance(fixed_prefix_cache, _NPUStaticPrefixCache)
+                    else DynamicCache.from_legacy_cache(
+                        fixed_prefix_cache.to_legacy_cache()
+                    )
                 )
                 dense_outputs = _dense_block_prefill(
                     self,
                     cur_x[:, fixed_prefix_length:],
                     cur_positions[:, fixed_prefix_length:],
                     refresh_cache,
+                    logits_slice=block_length,
                 )
         finally:
+            self._llada_fast_rotated_queries = None
+            self._llada_fast_capture_start = None
             if handles is not None:
                 for handle in handles:
                     handle.remove()
@@ -829,6 +993,13 @@ def _block_cache_generate(self, *args, **kwargs):
         cur_x[:, -block_length:] = block_tokens
         x[:, :current_window_end] = cur_x
 
+        collector = getattr(self, "_llada_query_losa_collector", None)
+        use_npu_runner = (
+            npu_runner is not None
+            and collector is None
+            and npu_runner.is_enabled(block_length)
+        )
+
         prefix_indices = None
         if prefix_sparse and block_start:
             prefix_cache, prefix_indices = _compact_prefix_cache(
@@ -848,10 +1019,38 @@ def _block_cache_generate(self, *args, **kwargs):
                 prefix_start_layer=(selection_layer + 1
                     if query_sparse and getattr(self.config,
                         "llada_prefix_dense_before_query_selection", False) else 0),
+                queries_already_rotated=queries_already_rotated,
             )
             previous_prefix_indices = prefix_indices
             previous_prefix_length = block_start
+        elif use_npu_runner:
+            prefix_cache = (
+                tuple(
+                    (key[:, :, :block_start, :], value[:, :, :block_start, :])
+                    for key, value in dense_outputs.past_key_values.to_legacy_cache()
+                )
+                if block_start > 0
+                else ()
+            )
         else:
+            prefix_cache = _prefix_from_dynamic_cache(
+                dense_outputs.past_key_values, block_start
+            )
+
+        runner_ready = (
+            npu_runner.prepare_block(
+                prefix_cache,
+                dense_outputs.past_key_values,
+                block_start,
+                block_end,
+                prefix_sparse=prefix_sparse,
+                query_sparse=query_sparse,
+                gen_id=npu_gen_id,
+            )
+            if use_npu_runner
+            else False
+        )
+        if not runner_ready and use_npu_runner and not prefix_sparse and block_start > 0:
             prefix_cache = _prefix_from_dynamic_cache(
                 dense_outputs.past_key_values, block_start
             )
@@ -862,17 +1061,34 @@ def _block_cache_generate(self, *args, **kwargs):
                 block_start,
                 block_end,
             )
-            if query_sparse
+            if query_sparse and not runner_ready
             else None
         )
         del dense_outputs
-        selection_state = {"positions": None, "step": 0, "sparse_cache": sparse_cache}
+        selection_state = {
+            "positions": None,
+            "positions_cpu": None,
+            "step": 0,
+            "sparse_cache": sparse_cache,
+            "npu_runner": npu_runner if runner_ready else None,
+            "tokens_cpu": (
+                x[0, block_start:block_end].tolist()
+                if (runner_ready or (input_ids.device.type == "npu" and collector is None))
+                else None
+            ),
+        }
         post_steps = 0
         max_iterations = max(steps, block_length) + max_post_steps
         for _ in range(1, max_iterations):
             old_block_tokens = x[:, block_start:block_end].clone()
             active_block_mask = old_block_tokens == mask_id
-            if not active_block_mask.any():
+            prev_tokens_cpu = selection_state.get("tokens_cpu")
+            has_active_mask = (
+                any(t == mask_id for t in prev_tokens_cpu)
+                if prev_tokens_cpu is not None and collector is None
+                else bool(active_block_mask.any())
+            )
+            if not has_active_mask:
                 post_steps += 1
                 if post_steps > max_post_steps:
                     break
@@ -930,27 +1146,57 @@ def _block_cache_generate(self, *args, **kwargs):
                 num_to_transfer,
                 logit_positions=logit_positions,
             )
-            if query_sparse and logit_positions is not None:
-                changed = block_tokens != old_block_tokens
-                allowed = torch.zeros_like(changed)
-                allowed.index_fill_(1, logit_positions, True)
-                if torch.any(changed & ~allowed):
-                    raise RuntimeError(
-                        "Query-sparse transfer changed a position without a corresponding logit"
-                    )
-            if collector is not None:
-                collector.end_step(transfer[0])
+            if prev_tokens_cpu is not None and collector is None:
+                new_tokens_cpu = block_tokens[0].tolist()
+                selection_state["tokens_cpu"] = new_tokens_cpu
+                any_transfer = new_tokens_cpu != prev_tokens_cpu
+            else:
+                if query_sparse and logit_positions is not None:
+                    changed = block_tokens != old_block_tokens
+                    allowed = torch.zeros_like(changed)
+                    allowed.index_fill_(1, logit_positions, True)
+                    if torch.any(changed & ~allowed):
+                        raise RuntimeError(
+                            "Query-sparse transfer changed a position without a corresponding logit"
+                        )
+                if collector is not None:
+                    collector.end_step(transfer[0])
+                any_transfer = bool(transfer.any())
             x[:, block_start:block_end] = block_tokens
-            if not active_block_mask.any() and not transfer.any():
+            if not has_active_mask and not any_transfer:
                 break
 
-        if torch.any(x[:, block_start:block_end] == mask_id):
+        final_tokens_cpu = selection_state.get("tokens_cpu")
+        still_masked = (
+            any(t == mask_id for t in final_tokens_cpu)
+            if final_tokens_cpu is not None and collector is None
+            else bool(torch.any(x[:, block_start:block_end] == mask_id))
+        )
+        if still_masked:
             raise RuntimeError(f"Block {block_idx} still contains mask tokens after block-cache steps")
         if eos_early_stop:
-            generated_part = x[0, prompt_length:block_end]
-            eos_positions = (generated_part == eos_id).nonzero(as_tuple=True)[0]
-            if len(eos_positions):
-                break
+            if final_tokens_cpu is not None and collector is None:
+                start_in_block = max(0, prompt_length - block_start)
+                if any(t == eos_id for t in final_tokens_cpu[start_in_block:]):
+                    break
+            else:
+                generated_part = x[0, prompt_length:block_end]
+                eos_positions = (generated_part == eos_id).nonzero(as_tuple=True)[0]
+                if len(eos_positions):
+                    break
+        if (
+            fixed_prefix_cache is not None
+            and block_idx + 1 < num_blocks
+            and block_start == fixed_prefix_length
+        ):
+            _dense_block_prefill(
+                self,
+                x[:, block_start:block_end],
+                position_ids[:, block_start:block_end],
+                fixed_prefix_cache,
+                compute_logits=False,
+            )
+            fixed_prefix_length = block_end
 
     generated = x[:, prompt_length : prompt_length + gen_length]
     return _trim_to_first_eos(generated, eos_id)
@@ -1042,6 +1288,7 @@ def patch_llada_model(
                 attention._llada_losa_model = model
                 attention.layer_idx = layer_idx
                 attention.forward = types.MethodType(_losa_attention_forward, attention)
+    model._npu_graph_runner = None
     model.generate = types.MethodType(_block_cache_generate, model)
     return model
 
@@ -1097,6 +1344,11 @@ def _pack_block(block):
 
 def patch_moe_experts(model):
     """Patch all compatible routed MoE blocks in ``model`` in-place."""
+    from src.npu_compat import is_npu_available, npu_install_moe
+    if is_npu_available():
+        patched = npu_install_moe(model)
+        model._llada_moe_expert_patch_count = patched
+        return patched
     patched = 0
     for module in model.modules():
         if _pack_block(module):

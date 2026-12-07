@@ -1,12 +1,21 @@
 """Small-candidate QK kernel, with QK reference fallback (never Raw L1)."""
+from __future__ import annotations
 import math
 import torch
-import triton
-import triton.language as tl
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
 from src.reference.sparse.qk_prefix import prefix_indices as reference, validate, finish_union
 
 
-@triton.jit
+def _noop_jit(fn):
+    return fn
+
+
+@(triton.jit if triton is not None else _noop_jit)
 def _qk_distance_minima(Q, K, M, I, S,
                        qs1, qs2, qs3, ks1, ks2, ks3,
                        QLEN: tl.constexpr, QHEADS: tl.constexpr, KHEADS: tl.constexpr,
@@ -62,7 +71,7 @@ def prefix_indices(query, key, token_budget, chunk_size=256, bucket_thresholds=N
     length = key.shape[2]
     budget = max(0,min(int(token_budget),length))
     rows = query.shape[1]*query.shape[2]
-    eligible = (query.is_cuda and key.is_cuda and query.dtype==key.dtype
+    eligible = (triton is not None and query.is_cuda and key.is_cuda and query.dtype==key.dtype
                 and query.dtype in (torch.float16,torch.bfloat16)
                 and query.shape[-1]==128 and 0<budget<length<=2048
                 and math.ceil(budget/rows)==1)

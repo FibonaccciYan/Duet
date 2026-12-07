@@ -27,7 +27,7 @@ from .attention_patch import install_paper_losa_attention
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_PATHS = {
-    "llada": "/data0/ysy/models/LLaDA2.1-mini",
+    "llada": "/data/models/LLaDA2.1-mini",
     "sdar": "/data0/ysy/models/SDAR-8B-Chat-b32",
 }
 
@@ -36,7 +36,9 @@ def set_seed(seed: int) -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.manual_seed_all(seed)
+    elif torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
@@ -87,14 +89,24 @@ def load_model_and_tokenizer(
                 # Some SDAR checkpoints omit pad_token_id, but their modeling
                 # code unconditionally reads it while constructing embeddings.
                 config.pad_token_id = 151643
-            model = code.model_cls.from_pretrained(
-                model_path,
-                config=config,
-                device_map="auto",
-                torch_dtype=getattr(torch, dtype),
-                attn_implementation=attn_implementation,
-                trust_remote_code=False,
-            ).eval()
+            _use_npu = hasattr(torch, "npu") and torch.npu.is_available()
+            if _use_npu:
+                model = code.model_cls.from_pretrained(
+                    model_path,
+                    config=config,
+                    torch_dtype=getattr(torch, dtype),
+                    attn_implementation=attn_implementation,
+                    trust_remote_code=False,
+                ).to("npu:0").eval()
+            else:
+                model = code.model_cls.from_pretrained(
+                    model_path,
+                    config=config,
+                    device_map="auto",
+                    torch_dtype=getattr(torch, dtype),
+                    attn_implementation=attn_implementation,
+                    trust_remote_code=False,
+                ).eval()
             tokenizer = AutoTokenizer.from_pretrained(
                 model_path,
                 trust_remote_code=True,

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import torch
+from src.npu_compat import synchronize as _dev_sync
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -328,15 +329,13 @@ def main() -> int:
                         generation_kwargs["eb_threshold"] = 0.35
                 else:
                     generation_kwargs.update(editing_threshold=editing_threshold, num_to_transfer=1)
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+                _dev_sync()
                 if stats_enabled:
                     model._prefix_selection_stats.clear()
                 started = time.perf_counter()
                 with torch.inference_mode():
                     tokens = model.generate(**generation_kwargs)
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+                _dev_sync()
                 elapsed_seconds = time.perf_counter() - started
                 if stats_enabled:
                     sample_stats = [dict(r, task=task, sample_index=index,

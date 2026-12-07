@@ -47,6 +47,7 @@ from transformers.utils import (
     replace_return_docstrings,
 )
 from src.model.llada2_1.configuration import LLaDA2MoeConfig
+from src.npu_compat import npu_add_rms_norm, npu_rms_norm, npu_rotary_embedding, torch_npu
 from transformers.generation.utils import GenerationMixin
 
 
@@ -79,6 +80,8 @@ class LLaDA2MoeRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states):
+        if hidden_states.device.type == "npu":
+            return npu_rms_norm(hidden_states, self.weight, self.variance_epsilon)
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -185,6 +188,9 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     Returns:
         `tuple(torch.Tensor)` comprising the query and key tensors rotated using the Rotary Position Embedding.
     """
+    if q.device.type == "npu" and unsqueeze_dim == 1:
+        return npu_rotary_embedding(q, cos, sin), npu_rotary_embedding(k, cos, sin)
+
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
 
@@ -531,6 +537,26 @@ class LLaDA2MoeAttention(nn.Module):
                 key_states, value_states, self.layer_idx, cache_kwargs
             )
 
+        if (
+            query_states.device.type == "npu"
+            and torch_npu is not None
+            and not output_attentions
+            and not self.training
+            and (attention_mask is None or getattr(attention_mask, "_all_visible", False))
+        ):
+            attn_out, _ = torch_npu.npu_fused_infer_attention_score(
+                query_states if query_states.is_contiguous() else query_states.contiguous(),
+                key_states if key_states.is_contiguous() else key_states.contiguous(),
+                value_states if value_states.is_contiguous() else value_states.contiguous(),
+                num_heads=self.num_heads,
+                num_key_value_heads=self.num_key_value_heads,
+                scale=self.scaling,
+                input_layout="BNSD",
+                softmax_lse_flag=False,
+            )
+            attn_output = attn_out.transpose(1, 2).reshape(*input_shape, -1)
+            return self.dense(attn_output), None, past_key_value
+
         attention_interface: Callable = eager_attention_forward
         if self.config._attn_implementation != "eager":
             attention_interface = ALL_ATTENTION_FUNCTIONS[
@@ -628,11 +654,19 @@ class LLaDA2MoeDecoderLayer(nn.Module):
             position_embeddings=position_embeddings,
             use_cache=use_cache,
         )
-        hidden_states = residual + hidden_states
+        if residual.device.type == "npu" and not self.training:
+            hidden_states, residual = npu_add_rms_norm(
+                residual,
+                hidden_states,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+            )
+        else:
+            hidden_states = residual + hidden_states
 
-        # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+            # Fully Connected
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         if isinstance(hidden_states, tuple):
             hidden_states, router_logits = hidden_states

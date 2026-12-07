@@ -8,6 +8,7 @@ import subprocess
 import time
 
 import torch
+from src.npu_compat import synchronize as _dev_sync
 from scripts.original.performance import narrative80_llada_benchmark as base
 from scripts.original.performance import narrative80_losa_benchmark as losa
 from scripts.original.performance import narrative80_focus_benchmark as focus
@@ -125,10 +126,10 @@ def run(c):
     for i in range(c["warmups"]):
         clock = Clock()
         torch.manual_seed(c["seed"])
-        torch.cuda.synchronize()
+        _dev_sync()
         start = time.perf_counter()
         output = call(clock, first)
-        torch.cuda.synchronize()
+        _dev_sync()
         warmups.append(time.perf_counter() - start)
         assert tokens(output).shape == (1, c["gen_length"])
         print("WARM", i, warmups[-1], flush=True)
@@ -140,10 +141,10 @@ def run(c):
         for repeat in range(c["repeats"]):
             clock = Clock()
             torch.manual_seed(c["seed"])
-            torch.cuda.synchronize()
+            _dev_sync()
             start = time.perf_counter()
             output = call(clock, ids)
-            torch.cuda.synchronize()
+            _dev_sync()
             seconds = time.perf_counter()-start
             value = tokens(output)
             assert value.shape == (1, c["gen_length"])
@@ -157,7 +158,7 @@ def run(c):
         clock = Clock(timing=True)
         torch.manual_seed(c["seed"])
         measured = call(clock, ids)
-        torch.cuda.synchronize()
+        _dev_sync()
         assert tokens(measured).cpu().tolist()[0] == runs[0]["output_ids"]
         assert clock.counts == runs[0]["steps_per_block"]
         assert all(r["output_ids"] == runs[0]["output_ids"] for r in runs)
